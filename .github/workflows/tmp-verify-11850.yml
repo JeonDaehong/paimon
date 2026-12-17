@@ -1,0 +1,42 @@
+name: tmp-verify-11850
+on:
+  push:
+    branches: [tmp-verify-11850-v3]
+env:
+  MAVEN_OPTS: -Xmx4096m
+  TESTS: "PartialUpdateTableTest#testNullSequenceGroupKeepsNotNullFieldOfOtherGroup PartialUpdateTableTest#testNullSequenceGroupInPostponeMergeOnRead PartialUpdateTableTest#testLocalMergeKeepsRowKindField"
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [control-old-head, new]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          java-version: 8
+          distribution: temurin
+      - name: Use old head main code
+        if: matrix.variant == 'control-old-head'
+        run: |
+          git checkout 764590c7a837c15474a35fc6f0daf9aa5ddb2895 -- paimon-core/src/main
+          git status --short
+      - name: Build
+        run: mvn -T 2C -B -ntp install -DskipTests -Dspotless.check.skip=true -Drat.skip=true -pl paimon-core -am
+      - name: New tests one by one
+        run: |
+          for t in $TESTS; do
+            mvn -B -ntp surefire:test -pl paimon-core -Dtest="$t" -DfailIfNoTests=false > out.log 2>&1; rc=$?
+            echo "== $t rc=$rc"; grep -E "Tests run:|FAIL|Exception|expected|Expecting|but" out.log | head -20
+          done
+      - name: Spotless
+        if: matrix.variant == 'new'
+        run: mvn -B -ntp spotless:check -pl paimon-core
+      - name: Core tests
+        if: matrix.variant == 'new'
+        run: mvn -B -ntp surefire:test -pl paimon-core -Duser.timezone=GMT+00:00 -Dsurefire.failIfNoSpecifiedTests=false
