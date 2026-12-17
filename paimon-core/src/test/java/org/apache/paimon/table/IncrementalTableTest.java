@@ -376,6 +376,37 @@ public class IncrementalTableTest extends TableTestBase {
         assertThat(split.afterFiles()).hasSize(2);
     }
 
+    @Test
+    public void tmpFirstRowRepro() throws Exception {
+        Identifier identifier = identifier("T");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.INT())
+                        .column("col2", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", "1")
+                        .option("write-only", "true")
+                        .option("merge-engine", "first-row")
+                        .build();
+        catalog.createTable(identifier, schema, true);
+        Table table = catalog.getTable(identifier);
+        write(table, GenericRow.of(1, 100, 1), GenericRow.of(2, 7, 7));
+        write(table, GenericRow.of(10, 1, 1));
+        write(table, GenericRow.of(1, 5, null));
+        table.createTag("TAG1", 2);
+        table.createTag("TAG2", 3);
+        System.out.println("REPRO full=" + read(table));
+        System.out.println(
+                "REPRO tag=" + read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")));
+        System.out.println(
+                "REPRO diff="
+                        + read(
+                                table,
+                                Pair.of(INCREMENTAL_BETWEEN, "2,3"),
+                                Pair.of(INCREMENTAL_BETWEEN_SCAN_MODE, "diff")));
+    }
+
     private static Stream<Arguments> mergeModes() {
         return Stream.of("aggregation", "partial-update", "sequence-field")
                 .flatMap(mode -> Stream.of(Arguments.of(mode, false), Arguments.of(mode, true)));
