@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [control-old-head, new]
+        variant: [control-old-head]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -30,13 +30,14 @@ jobs:
         run: mvn -T 2C -B -ntp install -DskipTests -Dspotless.check.skip=true -Drat.skip=true -pl paimon-core -am
       - name: New tests one by one
         run: |
+          set +e
           for t in $TESTS; do
             mvn -B -ntp surefire:test -pl paimon-core -Dtest="$t" -DfailIfNoTests=false > out.log 2>&1; rc=$?
             echo "== $t rc=$rc"; grep -E "Tests run:|FAIL|Exception|expected|Expecting|but" out.log | head -20
           done
       - name: Spotless
-        if: matrix.variant == 'new'
+        if: false
         run: mvn -B -ntp spotless:check -pl paimon-core
       - name: Core tests
-        if: matrix.variant == 'new'
+        if: false
         run: mvn -B -ntp surefire:test -pl paimon-core -Duser.timezone=GMT+00:00 -Dsurefire.failIfNoSpecifiedTests=false
