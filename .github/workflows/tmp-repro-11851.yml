@@ -25,5 +25,6 @@ jobs:
         run: git checkout 58e61089bd -- paimon-core/src/main && git status --short
       - run: mvn -T 2C -B -ntp install -DskipTests -Dspotless.check.skip=true -Drat.skip=true -pl paimon-core -am
       - run: |
+          set +e
           mvn -B -ntp surefire:test -pl paimon-core -Dtest='IncrementalTableTest#tmpFirstRowRepro' -DfailIfNoTests=false > out.log 2>&1; echo rc=$?
           grep -E "REPRO|Tests run:|No tests" out.log; tail -40 out.log
