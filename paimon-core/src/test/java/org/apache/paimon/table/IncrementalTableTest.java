@@ -396,11 +396,12 @@ public class IncrementalTableTest extends TableTestBase {
         write(table, GenericRow.of(1, 5, null));
         table.createTag("TAG1", 2);
         table.createTag("TAG2", 3);
-        System.out.println("REPRO full=" + read(table));
-        System.out.println(
-                "REPRO tag=" + read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")));
-        System.out.println(
-                "REPRO diff="
+        String full = "REPRO full=" + read(table);
+        String tag = " tag=" + read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2"));
+        throw new AssertionError(
+                full
+                        + tag
+                        + " diff="
                         + read(
                                 table,
                                 Pair.of(INCREMENTAL_BETWEEN, "2,3"),
