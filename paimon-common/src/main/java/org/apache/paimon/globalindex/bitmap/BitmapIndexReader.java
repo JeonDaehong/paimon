@@ -53,7 +53,7 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
     private final GlobalIndexCache cache;
     private final GlobalIndexIOMeta meta;
     private final BitmapGlobalIndexFormat.Footer footer;
-    private final LazyField<List<BitmapGlobalIndexFormat.DictionaryBlockMeta>> dictionaryBlocks;
+    private final LazyField<DictionaryIndex> dictionaryIndex;
 
     BitmapIndexReader(
             KeySerializer keySerializer,
@@ -77,7 +77,7 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
                                             BitmapGlobalIndexFormat.Footer.class),
                                     () -> BitmapGlobalIndexFormat.readFooter(this, meta.fileSize()),
                                     ignored -> 128L);
-            this.dictionaryBlocks = new LazyField<>(this::readDictionaryIndex);
+            this.dictionaryIndex = new LazyField<>(this::readDictionaryIndex);
         } catch (IOException | RuntimeException e) {
             IOUtils.closeQuietly(input);
             throw e;
@@ -198,10 +198,11 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         if (literal == null) {
             return new RoaringNavigableMap64();
         }
-        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryBlocks.get();
+        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryIndex.get().blocks;
         int index = findLogicalDictionaryBlockIndex(blocks, literal);
-        BitmapGlobalIndexFormat.BlockInfo posting =
-                index < 0 ? null : findBitmapBlock(dictionaryBlock(blocks.get(index)), literal);
+        BitmapGlobalIndexFormat.DictionaryBlock block =
+                index < 0 ? null : dictionaryBlock(blocks.get(index));
+        BitmapGlobalIndexFormat.BlockInfo posting = findBitmapBlock(index, block, literal);
         // Results are mutable. The cache owns the original bitmap.
         return posting == null ? new RoaringNavigableMap64() : copy(readBitmap(posting));
     }
@@ -226,7 +227,7 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
             boolean matchAll,
             Map<Object, RoaringNavigableMap64> spanningKeys) {
         RoaringNavigableMap64 result = null;
-        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryBlocks.get();
+        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryIndex.get().blocks;
         BitmapGlobalIndexFormat.DictionaryBlock current = null;
         int currentIndex = -1;
         for (Object key : sortedKeys) {
@@ -236,7 +237,7 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
                 currentIndex = index;
             }
             BitmapGlobalIndexFormat.BlockInfo posting =
-                    index < 0 ? null : findBitmapBlock(current, key);
+                    findBitmapBlock(index, index < 0 ? null : current, key);
             RoaringNavigableMap64 union = spanningKeys.get(key);
             if (union != null) {
                 if (posting != null) {
@@ -279,7 +280,7 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         }
         BitmapGlobalIndexFormat.SerializedKey upperBound = prefixUpperBound(prefix);
 
-        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryBlocks.get();
+        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryIndex.get().blocks;
         int first = firstPossibleDictionaryBlock(blocks, prefix);
         int last =
                 upperBound == null
@@ -410,7 +411,13 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
             @Nullable Object upper,
             boolean rangeBounds) {
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
-        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryBlocks.get();
+        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryIndex.get().blocks;
+        if (mayBeByteOrdered()) {
+            // The block bounds only tell the values in a block if the keys are in value order.
+            lower = null;
+            upper = null;
+            rangeBounds = false;
+        }
         int rawLowerBlock = lower == null ? -1 : findLogicalDictionaryBlockIndex(blocks, lower);
         int firstBlock = Math.max(0, rawLowerBlock);
         int upperBlock =
@@ -440,7 +447,7 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
     private RoaringNavigableMap64 scanSerializedDictionary(
             Predicate<BitmapGlobalIndexFormat.SerializedKey> keyPredicate) {
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
-        for (BitmapGlobalIndexFormat.DictionaryBlockMeta blockMeta : dictionaryBlocks.get()) {
+        for (BitmapGlobalIndexFormat.DictionaryBlockMeta blockMeta : dictionaryIndex.get().blocks) {
             BitmapGlobalIndexFormat.DictionaryBlock dictionaryBlock = dictionaryBlock(blockMeta);
             for (BitmapGlobalIndexFormat.DictionaryEntry entry : dictionaryBlock.entries) {
                 if (keyPredicate.test(entry.key)) {
@@ -456,6 +463,44 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
             BitmapGlobalIndexFormat.SerializedKey key) {
         int index = findSerializedDictionaryBlockIndex(blocks, key);
         return Math.max(index, 0);
+    }
+
+    /**
+     * Whether the keys may be in the order of their serialized bytes, as written by PyPaimon before
+     * it changed to value order. The file does not record its order, but the first keys of the
+     * blocks rule out byte order for most files. Both orders are the same for strings.
+     */
+    private boolean mayBeByteOrdered() {
+        return !(keySerializer instanceof KeySerializer.StringSerializer)
+                && dictionaryIndex.get().firstKeysInByteOrder;
+    }
+
+    /** Finds a key in the block chosen by value order, then by byte order if it may be used. */
+    @Nullable
+    private BitmapGlobalIndexFormat.BlockInfo findBitmapBlock(
+            int blockIndex,
+            @Nullable BitmapGlobalIndexFormat.DictionaryBlock dictionaryBlock,
+            Object key) {
+        BitmapGlobalIndexFormat.BlockInfo posting =
+                dictionaryBlock == null ? null : findBitmapBlock(dictionaryBlock, key);
+        if (posting != null || !mayBeByteOrdered()) {
+            return posting;
+        }
+
+        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryIndex.get().blocks;
+        BitmapGlobalIndexFormat.SerializedKey serializedKey =
+                BitmapGlobalIndexFormat.SerializedKey.fromObject(keySerializer, key);
+        int index = findSerializedDictionaryBlockIndex(blocks, serializedKey);
+        if (index < 0) {
+            return null;
+        }
+        List<BitmapGlobalIndexFormat.DictionaryEntry> entries =
+                (index == blockIndex ? dictionaryBlock : dictionaryBlock(blocks.get(index)))
+                        .entries;
+        int position = lowerBound(entries, serializedKey);
+        return position < entries.size() && entries.get(position).key.equals(serializedKey)
+                ? entries.get(position).bitmapBlock
+                : null;
     }
 
     @Nullable
@@ -533,7 +578,7 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
                 meta.filePath(), meta.fileSize(), type, block.offset, block.length, 0);
     }
 
-    private List<BitmapGlobalIndexFormat.DictionaryBlockMeta> readDictionaryIndex() {
+    private DictionaryIndex readDictionaryIndex() {
         try {
             return cache.metadata()
                     .getOrLoad(
@@ -542,8 +587,7 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
                                     new DictionaryIndex(
                                             BitmapGlobalIndexFormat.readIndexBlock(
                                                     this, footer.indexBlock)),
-                            DictionaryIndex::retainedSizeInBytes)
-                    .blocks;
+                            DictionaryIndex::retainedSizeInBytes);
         } catch (IOException e) {
             throw new RuntimeException("Failed to read bitmap dictionary block index.", e);
         }
@@ -551,9 +595,15 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
 
     private static final class DictionaryIndex {
         private final List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks;
+        private final boolean firstKeysInByteOrder;
 
         private DictionaryIndex(List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks) {
             this.blocks = blocks;
+            boolean inByteOrder = true;
+            for (int i = 1; i < blocks.size() && inByteOrder; i++) {
+                inByteOrder = blocks.get(i - 1).firstKey.compareTo(blocks.get(i).firstKey) < 0;
+            }
+            this.firstKeysInByteOrder = inByteOrder;
         }
 
         private long retainedSizeInBytes() {

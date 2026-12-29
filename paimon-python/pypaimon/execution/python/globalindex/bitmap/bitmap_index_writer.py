@@ -18,6 +18,7 @@
 """Bitmap global index writer compatible with Java's bitmap format."""
 
 from dataclasses import dataclass
+from functools import cmp_to_key
 import struct
 from typing import Dict, List
 
@@ -189,7 +190,7 @@ class BitmapIndexWriter:
         current = _DictionaryBlockBuilder()
         value_count = 0
 
-        for serialized_key, bitmap in sorted(self._bitmaps.items()):
+        for serialized_key, bitmap in self._sorted_bitmaps():
             bitmap_block = _write_bitmap_block(output, bitmap)
             entry = _DictionaryEntry(serialized_key, bitmap_block)
             if (
@@ -204,6 +205,18 @@ class BitmapIndexWriter:
         if current.has_entries():
             dictionary_blocks.append(_write_dictionary_block(output, current))
         return dictionary_blocks, value_count
+
+    def _sorted_bitmaps(self):
+        """Java and Rust readers binary search the keys, so write them in value order."""
+        def compare(left, right):
+            # -0.0 and 0.0 are equal here, but Java expects -0.0 first.
+            return (self._comparator(left[0], right[0])
+                    or (left[1] < right[1]) - (left[1] > right[1]))
+
+        order = cmp_to_key(compare)
+        return sorted(
+            self._bitmaps.items(),
+            key=lambda item: order((self._key_serializer.deserialize(item[0]), item[0])))
 
     def _update_min_max(self, key) -> None:
         if self._first_key is None or self._comparator(key, self._first_key) < 0:

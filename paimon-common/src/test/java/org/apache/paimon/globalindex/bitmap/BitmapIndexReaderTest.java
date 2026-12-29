@@ -40,13 +40,18 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -254,6 +259,60 @@ public class BitmapIndexReaderTest {
             comparisons.set(0);
             assertRows(reader.visitRange(510, 511, false, true).get(), 511L);
             assertThat(comparisons.get()).isLessThanOrEqualTo(keyCount + 3 + 1);
+        }
+    }
+
+    /** PyPaimon used to write the keys in the order of their little-endian bytes. */
+    @ParameterizedTest
+    @ValueSource(ints = {1, 40, 256, 16 * 1024})
+    void testKeysInByteOrder(int dictionaryBlockSize) throws IOException {
+        KeySerializer serializer = new KeySerializer.IntSerializer();
+        for (int[] keys :
+                new int[][] {
+                    {1, 2, 256, 257},
+                    {-2, -1, 0, 1, 2},
+                    {1, 2, 3, 257, 65536},
+                    IntStream.range(-130, 300).toArray()
+                }) {
+            Path path = new Path(fileWriter.newFilePath("bitmap"));
+            RoaringNavigableMap64 allRows = new RoaringNavigableMap64();
+            try (PositionOutputStream out = fileIO.newOutputStream(path, true)) {
+                BitmapGlobalIndexFormat.StreamingWriter writer =
+                        new BitmapGlobalIndexFormat.StreamingWriter(out, dictionaryBlockSize, null);
+                TreeMap<BitmapGlobalIndexFormat.SerializedKey, Integer> sorted = new TreeMap<>();
+                for (int i = 0; i < keys.length; i++) {
+                    sorted.put(
+                            BitmapGlobalIndexFormat.SerializedKey.fromObject(serializer, keys[i]),
+                            i);
+                    allRows.add(i);
+                }
+                for (Map.Entry<BitmapGlobalIndexFormat.SerializedKey, Integer> entry :
+                        sorted.entrySet()) {
+                    RoaringNavigableMap64 rows = new RoaringNavigableMap64();
+                    rows.add(entry.getValue());
+                    writer.write(entry.getKey(), rows);
+                }
+                writer.finish(new RoaringNavigableMap64(), allRows);
+            }
+
+            GlobalIndexIOMeta meta =
+                    new GlobalIndexIOMeta(path, fileIO.getFileSize(path), keys.length, null);
+            try (BitmapIndexReader reader =
+                    new BitmapIndexReader(serializer, fileReader, meta, null)) {
+                for (int i = 0; i < keys.length; i++) {
+                    int key = keys[i];
+                    assertRows(reader.visitEqual(key).get(), i);
+                    assertRows(reader.visitIn(Arrays.asList(key, 100_000)).get(), i);
+                    assertRows(reader.visitLessThan(key).get(), LongStream.range(0, i).toArray());
+                    assertRows(
+                            reader.visitGreaterOrEqual(key).get(),
+                            LongStream.range(i, keys.length).toArray());
+                    assertRows(
+                            reader.visitBetween(keys[0], key).get(),
+                            LongStream.rangeClosed(0, i).toArray());
+                }
+                assertRows(reader.visitEqual(100_000).get());
+            }
         }
     }
 

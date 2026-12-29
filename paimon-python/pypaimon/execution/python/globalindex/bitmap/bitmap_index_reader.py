@@ -142,7 +142,7 @@ class BitmapIndexReader:
             offset = data_input.read_var_len_long()
             length = data_input.read_var_len_int()
             blocks.append(_DictionaryBlockMeta(offset, length, first_key))
-        return sorted(blocks, key=lambda block: block.first_key)
+        return blocks
 
     def _read_dictionary_block(self, block: _DictionaryBlockMeta) -> List[_DictionaryEntry]:
         data_input = MemorySliceInput(self._read_compressible_block(block))
@@ -192,13 +192,13 @@ class BitmapIndexReader:
                     self._dictionary_block_cache[meta] = block
         return block
 
-    def _find_dictionary_block_index(self, key: bytes) -> int:
+    def _last_dictionary_block(self, starts_before: Callable[[bytes], bool]) -> int:
         blocks = self._get_dictionary_blocks()
         low = 0
         high = len(blocks) - 1
         while low <= high:
             mid = (low + high) >> 1
-            if blocks[mid].first_key <= key:
+            if starts_before(blocks[mid].first_key):
                 low = mid + 1
             else:
                 high = mid - 1
@@ -206,18 +206,26 @@ class BitmapIndexReader:
 
     def _find_bitmap_block(self, key: bytes) -> Optional[_BlockInfo]:
         blocks = self._get_dictionary_blocks()
-        if not blocks:
-            return None
+        value = self._key_serializer.deserialize(key)
 
-        index = self._find_dictionary_block_index(key)
-        if index < 0:
-            return None
+        def compare(first_key):
+            return self._comparator(self._key_serializer.deserialize(first_key), value)
 
-        for entry in self._get_dictionary_block(blocks[index]):
-            if entry.key == key:
-                return entry.bitmap_block
-            if entry.key > key:
-                return None
+        # Different keys can compare as equal, such as -0.0 and 0.0 or timestamps with
+        # nanoseconds, so also check the block before the first equal one.
+        last = self._last_dictionary_block(lambda first_key: compare(first_key) <= 0)
+        first = self._last_dictionary_block(lambda first_key: compare(first_key) < 0)
+        candidates = list(range(last, max(first, 0) - 1, -1))
+        # Older PyPaimon versions wrote the keys in byte order. The file does not record
+        # its order, so a key which is not found by value is also searched by bytes.
+        index = self._last_dictionary_block(lambda first_key: first_key <= key)
+        if index >= 0 and index not in candidates:
+            candidates.append(index)
+
+        for index in candidates:
+            for entry in self._get_dictionary_block(blocks[index]):
+                if entry.key == key:
+                    return entry.bitmap_block
         return None
 
     def _union_bitmap_run(self, blocks: List[_BlockInfo], result: RoaringBitmap64) -> None:

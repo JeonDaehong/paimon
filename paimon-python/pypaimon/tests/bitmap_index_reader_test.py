@@ -20,6 +20,8 @@
 import os
 import tempfile
 import unittest
+from datetime import datetime
+from decimal import Decimal
 from unittest.mock import patch
 
 from pypaimon.execution.python.globalindex.bitmap.bitmap_index_reader import BitmapIndexReader
@@ -91,3 +93,64 @@ class BitmapIndexReaderTest(unittest.TestCase):
         with patch.object(self.reader, '_read_from', return_value=b''):
             with self.assertRaisesRegex(EOFError, 'Truncated bitmap'):
                 self.reader.visit_less_than(5)
+
+
+class BitmapIndexKeyOrderTest(unittest.TestCase):
+
+    KEYS = {
+        'INT': [-65536, -256, -2, -1, 0, 1, 2, 255, 256, 257, 65536],
+        'BIGINT': [-2 ** 40, -1, 0, 1, 255, 256, 2 ** 40],
+        'DOUBLE': [-2.5, -1.0, -0.0, 0.0, 0.5, 1.0, 256.0],
+        'DECIMAL(10, 2)': [Decimal('-2.56'), Decimal('-0.01'), Decimal('0.01'), Decimal('2.56')],
+        'DECIMAL(20, 0)': [Decimal(-256), Decimal(-1), Decimal(0), Decimal(255), Decimal(256)],
+        'TIMESTAMP(6)': [datetime(1969, 12, 31), datetime(1970, 1, 1, 0, 0, 0, 1),
+                         datetime(1970, 1, 1, 0, 0, 0, 256), datetime(2026, 1, 1)],
+        'STRING': ['a', 'ab', 'b', '\u00e9', '\U0001f600'],
+    }
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+
+    def _open(self, data_type, keys, block_size, byte_order):
+        serializer = create_serializer(AtomicType(data_type))
+        writer = BitmapIndexWriter(LocalFileIO(), self.directory, serializer, block_size)
+        if byte_order:
+            # The order of files written before the keys were sorted by value.
+            writer._sorted_bitmaps = lambda: sorted(writer._bitmaps.items())
+        # Rows are not in key order.
+        for row_id, key in reversed(list(enumerate(keys))):
+            writer.write(key, row_id)
+        entry = writer.finish()[0]
+        size = os.path.getsize(os.path.join(self.directory, entry.file_name))
+        reader = BitmapIndexReader(
+            serializer, LocalFileIO(), self.directory,
+            GlobalIndexIOMeta(entry.file_name, size, entry.meta))
+        self.addCleanup(reader.close)
+        return reader
+
+    def test_find_keys_in_value_and_byte_order(self):
+        for data_type, keys in self.KEYS.items():
+            for block_size in (1, 32, 16 * 1024):
+                for byte_order in (False, True):
+                    with self.subTest(type=data_type, block_size=block_size, byte_order=byte_order):
+                        reader = self._open(data_type, keys, block_size, byte_order)
+                        for row_id, key in enumerate(keys):
+                            self.assertEqual([row_id], reader.visit_equal(key).results().to_list())
+                        self.assertEqual(
+                            [0, len(keys) - 1],
+                            reader.visit_in([keys[-1], keys[0]]).results().to_list())
+
+                        reader = self._open(data_type, keys[::2], block_size, byte_order)
+                        for key in keys[1::2]:
+                            self.assertEqual([], reader.visit_equal(key).results().to_list())
+
+    def test_write_keys_in_value_order(self):
+        for data_type, keys in self.KEYS.items():
+            with self.subTest(type=data_type):
+                reader = self._open(data_type, keys, 1, False)
+                serializer = create_serializer(AtomicType(data_type))
+                self.assertEqual(
+                    [serializer.serialize(key) for key in keys],
+                    [block.first_key for block in reader._get_dictionary_blocks()])
